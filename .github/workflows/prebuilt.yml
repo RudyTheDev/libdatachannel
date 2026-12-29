@@ -1,0 +1,167 @@
+name: Prebuilt
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: libdatachannel version, as in its tags without the v
+        required: true
+        default: 0.25.0
+      openssl:
+        description: OpenSSL version
+        required: true
+        default: 3.5.10
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+  OPENSSL: ${{ inputs.openssl }}
+  # The oldest macOS it runs on
+  MACOSX_DEPLOYMENT_TARGET: "12.0"
+
+jobs:
+  build:
+    name: ${{ matrix.package }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: macos-universal
+            os: macos-latest
+            file: libdatachannel.dylib
+          # Not the latest, as it doesn't run on systems older than the one it's built on
+          - package: linux-x64
+            os: ubuntu-22.04
+            file: libdatachannel.so
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout libdatachannel
+        uses: actions/checkout@v6
+        with:
+          repository: paullouisageneau/libdatachannel
+          ref: v${{ inputs.version }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Get OpenSSL
+        run: |
+          mkdir openssl && cd openssl
+          url="https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL/openssl-$OPENSSL.tar.gz"
+          curl -fsSLO "$url"
+          curl -fsSLO "$url.sha256"
+          expected=$(grep -oE '[0-9a-f]{64}' "openssl-$OPENSSL.tar.gz.sha256")
+          echo "$expected  openssl-$OPENSSL.tar.gz" | shasum -a 256 -c -
+
+      - name: Build
+        run: |
+          build() { # name, OpenSSL's target, more for cmake
+            mkdir -p "openssl/$1"
+            tar xzf "openssl/openssl-$OPENSSL.tar.gz" -C "openssl/$1" --strip-components 1
+            (
+              cd "openssl/$1"
+              ./Configure "$2" no-shared no-tests no-apps no-docs --prefix="$PWD/installed" --libdir=lib
+              make -j4 > make.log 2>&1 || { tail -50 make.log; exit 1; }
+              make install_dev > /dev/null
+            )
+            root="$PWD/openssl/$1/installed"
+            cmake -S . -B "build-$1" -DCMAKE_BUILD_TYPE=Release \
+              -DUSE_GNUTLS=0 -DUSE_MBEDTLS=0 -DUSE_NICE=0 -DNO_EXAMPLES=ON -DNO_TESTS=ON \
+              -DCMAKE_INSTALL_LIBDIR=lib -DOPENSSL_USE_STATIC_LIBS=ON -DOPENSSL_ROOT_DIR="$root" \
+              -DOPENSSL_INCLUDE_DIR="$root/include" -DOPENSSL_CRYPTO_LIBRARY="$root/lib/libcrypto.a" -DOPENSSL_SSL_LIBRARY="$root/lib/libssl.a" \
+              "${@:3}"
+            cmake --build "build-$1" --parallel 4
+            cmake --install "build-$1" --prefix "installed-$1" --strip
+          }
+
+          mkdir package
+
+          if [ "$RUNNER_OS" = macOS ]; then
+            build arm64 darwin64-arm64-cc -DCMAKE_OSX_ARCHITECTURES=arm64
+            build x86_64 darwin64-x86_64-cc -DCMAKE_OSX_ARCHITECTURES=x86_64
+            lipo -create installed-arm64/lib/libdatachannel.dylib installed-x86_64/lib/libdatachannel.dylib -output package/${{ matrix.file }}
+            install_name_tool -id "@rpath/${{ matrix.file }}" package/${{ matrix.file }}
+            # Apple silicon runs nothing without a signature, this one is of nobody
+            codesign --force --sign - package/${{ matrix.file }}
+            cp -r installed-arm64/include package/
+          else
+            # OpenSSL's names stay inside, or a program with another OpenSSL could get them mixed up
+            build x64 linux-x86_64 -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--exclude-libs,ALL"
+            cp -L installed-x64/lib/libdatachannel.so package/${{ matrix.file }}
+            # There's only the one file, without its version in the name
+            sudo apt-get install -y patchelf > /dev/null
+            patchelf --set-soname ${{ matrix.file }} package/${{ matrix.file }}
+            cp -r installed-x64/include package/
+          fi
+
+          mkdir package/licenses
+          cp LICENSE package/licenses/libdatachannel.txt
+          cp deps/libjuice/LICENSE package/licenses/libjuice.txt
+          cp deps/libsrtp/LICENSE package/licenses/libsrtp.txt
+          cp deps/usrsctp/LICENSE.md package/licenses/usrsctp.txt
+          cp deps/plog/LICENSE package/licenses/plog.txt
+          tar xzOf "openssl/openssl-$OPENSSL.tar.gz" "openssl-$OPENSSL/LICENSE.txt" > package/licenses/OpenSSL.txt
+
+      - name: Check what it needs
+        run: |
+          cd package
+          if [ "$RUNNER_OS" = macOS ]; then
+            lipo -info ${{ matrix.file }}
+            codesign --verify --verbose ${{ matrix.file }}
+            otool -l ${{ matrix.file }} | grep minos
+            needs=$(otool -L ${{ matrix.file }})
+            echo "$needs"
+            if echo "$needs" | grep -E "^\s" | grep -vE "@rpath/${{ matrix.file }}|/usr/lib/|/System/"; then echo "Needs more than what every Mac has"; exit 1; fi
+          else
+            needs=$(readelf -d ${{ matrix.file }} | grep NEEDED)
+            echo "$needs"
+            if echo "$needs" | grep -E "libssl|libcrypto"; then echo "OpenSSL isn't inside"; exit 1; fi
+            if nm -D --defined-only ${{ matrix.file }} | grep -E " (SSL_|EVP_)"; then echo "OpenSSL's names are visible"; exit 1; fi
+          fi
+
+      # libdatachannel's own test for its Windows packages: two peers connect and send a message
+      - name: Test
+        run: |
+          test() { # compiler's arguments
+            c++ -std=c++17 "$@" -Ipackage/include .github/prebuild-test/main.cpp -Lpackage -ldatachannel -Wl,-rpath,"$PWD/package" -pthread -o prebuild-test
+            ./prebuild-test
+          }
+
+          if [ "$RUNNER_OS" = macOS ]; then
+            test -arch arm64
+            test -arch x86_64
+          else
+            test
+          fi
+
+      - name: Zip
+        run: |
+          cd package
+          zip -r "../libdatachannel-v$VERSION-${{ matrix.package }}.zip" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.package }}
+          path: libdatachannel-v${{ inputs.version }}-${{ matrix.package }}.zip
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "v$VERSION-prebuilt" *.zip --target "$GITHUB_SHA" --title "libdatachannel $VERSION for macOS and Linux" \
+            --notes "The unchanged source of https://github.com/paullouisageneau/libdatachannel/releases/tag/v$VERSION, with OpenSSL $OPENSSL inside. For Windows, use the official files there."
