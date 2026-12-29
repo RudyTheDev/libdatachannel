@@ -29,8 +29,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Intel ones build for both, and the others are often all taken
           - package: macos-universal
-            os: macos-latest
+            os: macos-15-intel
             file: libdatachannel.dylib
           # Not the latest, as it doesn't run on systems older than the one it's built on
           - package: linux-x64
@@ -126,17 +127,8 @@ jobs:
       # libdatachannel's own test for its Windows packages: two peers connect and send a message
       - name: Test
         run: |
-          test() { # compiler's arguments
-            c++ -std=c++17 "$@" -Ipackage/include .github/prebuild-test/main.cpp -Lpackage -ldatachannel -Wl,-rpath,"$PWD/package" -pthread -o prebuild-test
-            ./prebuild-test
-          }
-
-          if [ "$RUNNER_OS" = macOS ]; then
-            test -arch arm64
-            test -arch x86_64
-          else
-            test
-          fi
+          c++ -std=c++17 -Ipackage/include .github/prebuild-test/main.cpp -Lpackage -ldatachannel -Wl,-rpath,"$PWD/package" -pthread -o prebuild-test
+          ./prebuild-test
 
       - name: Zip
         run: |
@@ -147,6 +139,26 @@ jobs:
         with:
           name: ${{ matrix.package }}
           path: libdatachannel-v${{ inputs.version }}-${{ matrix.package }}.zip
+
+  # The release doesn't wait for it, as there may be no free Mac of this kind for hours
+  test-macos-arm64:
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: paullouisageneau/libdatachannel
+          ref: v${{ inputs.version }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-universal
+
+      - name: Test
+        run: |
+          unzip -q "libdatachannel-v$VERSION-macos-universal.zip" -d package
+          c++ -std=c++17 -Ipackage/include .github/prebuild-test/main.cpp -Lpackage -ldatachannel -Wl,-rpath,"$PWD/package" -o prebuild-test
+          ./prebuild-test
 
   release:
     needs: build
